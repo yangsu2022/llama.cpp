@@ -324,6 +324,30 @@ void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+GGML_API void dequantize_row_q4_0_gs128(const block_q4_0_gs128 * GGML_RESTRICT x,
+                                        float * GGML_RESTRICT y,
+                                        int64_t k) {
+    const int qk = QK4_0_GS128; // 每个 block 存 128 个值
+    assert(k % qk == 0);
+
+    const int nb = k / qk; // block 个数
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        // 一个 block 里面有 128 个值，64 个字节，每字节存两个数
+        for (int j = 0; j < qk / 2; ++j) {
+            const uint8_t v = x[i].qs[j];
+
+            const int x0 = (v & 0x0F) - 8;  // [-8..7]
+            const int x1 = (v >> 4)   - 8;
+
+            y[i*qk + j]         = x0 * d;
+            y[i*qk + j + qk/2]  = x1 * d;
+        }
+    }
+}
+
 void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_1;
 
@@ -1916,6 +1940,107 @@ static void quantize_row_q4_0_impl(const float * GGML_RESTRICT x, block_q4_0 * G
             y[ib].qs[j] = L[j] | (L[j+16] << 4);
         }
     }
+}
+
+// reference implementation for deterministic creation of model files
+void quantize_row_q4_0_gs128_ref(
+        const float * GGML_RESTRICT x,
+        block_q4_0_gs128 * GGML_RESTRICT y,
+        int64_t k) {
+
+    static const int qk = QK4_0_GS128;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f; // absolute max
+        float max  = 0.0f;
+
+        // find absolute max in this block
+        for (int j = 0; j < qk; j++) {
+            const float v = x[i*qk + j];
+            if (amax < fabsf(v)) {
+                amax = fabsf(v);
+                max  = v;
+            }
+        }
+
+        // scale factor and inverse
+        const float d  = max / -8.0f;          // 4-bit quantization scale
+        const float id = d ? 1.0f/d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        // encode 2 values per byte (nibbles)
+        for (int j = 0; j < qk/2; ++j) {
+            const float x0 = x[i*qk + j] + 0.0f;          // lower half
+            const float x1 = x[i*qk + j + qk/2] + 0.0f;   // upper half
+
+            const uint8_t xi0 = MIN(15, (int8_t)(x0 * id + 8.5f));
+            const uint8_t xi1 = MIN(15, (int8_t)(x1 * id + 8.5f));
+
+            y[i].qs[j]  = xi0;
+            y[i].qs[j] |= xi1 << 4;
+        }
+    }
+}
+
+
+static void quantize_row_q4_0_gs128_impl(const float * GGML_RESTRICT x,
+                                         block_q4_0_gs128 * GGML_RESTRICT y,
+                                         int64_t n_per_row,
+                                         const float * quant_weights) {
+
+    if (!quant_weights) {
+        quantize_row_q4_0_gs128_ref(x, y, n_per_row);
+        return;
+    }
+
+    float weight[QK4_0_GS128];
+    int8_t L[QK4_0_GS128];
+
+    float sum_x2 = 0.0f;
+    for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
+    float sigma2 = sum_x2 / n_per_row;
+
+    const int64_t nb = n_per_row / QK4_0_GS128;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + QK4_0_GS128 * ib;
+        const float * qw = quant_weights + QK4_0_GS128 * ib;
+        for (int j = 0; j < QK4_0_GS128; ++j)
+            weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+
+        float d = make_qx_quants(QK4_0_GS128, 8, xb, L, 1, weight);
+        y[ib].d = GGML_FP32_TO_FP16(d);
+
+        const int nibbles = QK4_0_GS128 / 2;
+        for (int j = 0; j < nibbles; ++j) {
+            y[ib].qs[j] = L[2*j] | (L[2*j+1] << 4);
+        }
+    }
+}
+
+size_t quantize_q4_0_gs128(const float * GGML_RESTRICT src,
+                           void * GGML_RESTRICT dst,
+                           int64_t nrow,
+                           int64_t n_per_row,
+                           const float * quant_weights) {
+    if (!quant_weights) {
+        quantize_row_q4_0_gs128_ref(src, (block_q4_0_gs128*)dst, (int64_t)nrow*n_per_row);
+        return nrow * ((sizeof(block_q4_0_gs128)*n_per_row)/QK4_0_GS128);
+    }
+
+    size_t row_size = ((sizeof(block_q4_0_gs128)*n_per_row)/QK4_0_GS128);
+    char * qrow = (char *)dst;
+
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_q4_0_gs128_impl(src, (block_q4_0_gs128*)qrow, n_per_row, quant_weights);
+        src += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {

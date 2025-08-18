@@ -174,6 +174,12 @@ typedef struct {
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
 
+#define QK4_0_GS128 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK4_0_GS128 / 2];
+} block_q4_0_gs128;
+
 #define QK4_1 32
 typedef struct {
     GGML_EXTENSION union {
